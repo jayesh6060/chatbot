@@ -27,6 +27,17 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function isAllowedVercelOrigin(origin, env) {
+  const vercelHosts = [
+    env.VERCEL_URL,
+    env.VERCEL_PROJECT_PRODUCTION_URL,
+    env.VERCEL_BRANCH_URL,
+  ]
+    .filter(Boolean)
+    .map((host) => `https://${String(host).replace(/^https?:\/\//, '')}`);
+  return vercelHosts.includes(origin);
+}
+
 export function createApp(overrides = {}) {
   const env = overrides.env || process.env;
   const allowedOrigins = parseOrigins(env.CLIENT_ORIGIN);
@@ -36,6 +47,8 @@ export function createApp(overrides = {}) {
   const activeGenerations = overrides.activeGenerations || new Map();
 
   const app = express();
+  app.locals.provider = provider;
+  app.set('trust proxy', 1);
 
   app.use(
     helmet({
@@ -49,7 +62,11 @@ export function createApp(overrides = {}) {
         if (!origin) {
           return callback(null, true);
         }
-        if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        if (
+          allowedOrigins.includes('*') ||
+          allowedOrigins.includes(origin) ||
+          isAllowedVercelOrigin(origin, env)
+        ) {
           return callback(null, true);
         }
         return callback(null, false);
@@ -61,24 +78,22 @@ export function createApp(overrides = {}) {
 
   app.use(express.json({ limit: '16mb' }));
 
-  app.use('/api/health', createHealthRouter({ provider }));
-  app.use(
-    '/api/chat',
-    createChatRouter({
-      provider,
-      rateLimiter: overrides.disableRateLimit ? null : chatRateLimiter,
-      maxMessageLength,
-      maxHistoryMessages,
-      activeGenerations,
-    })
-  );
-  app.use(
-    '/api/voice',
-    createVoiceRouter({
-      provider,
-      rateLimiter: overrides.disableRateLimit ? null : voiceRateLimiter,
-    })
-  );
+  const healthRouter = createHealthRouter({ provider });
+  const chatRouter = createChatRouter({
+    provider,
+    rateLimiter: overrides.disableRateLimit ? null : chatRateLimiter,
+    maxMessageLength,
+    maxHistoryMessages,
+    activeGenerations,
+  });
+  const voiceRouter = createVoiceRouter({
+    provider,
+    rateLimiter: overrides.disableRateLimit ? null : voiceRateLimiter,
+  });
+
+  app.use(['/api/health', '/health'], healthRouter);
+  app.use(['/api/chat', '/chat'], chatRouter);
+  app.use(['/api/voice', '/voice'], voiceRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
@@ -86,24 +101,27 @@ export function createApp(overrides = {}) {
   return app;
 }
 
+const app = createApp();
+
 const isDirectExecution =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isDirectExecution) {
   const port = parsePositiveInt(process.env.PORT, 5000);
-  const provider = createAIProvider(process.env);
+  const provider = app.locals.provider || createAIProvider(process.env);
   const info = provider.getInfo();
-  const app = createApp({ provider });
 
   app.listen(port, () => {
-    console.log(`[FarmGrid AI] Server listening on http://localhost:${port}`);
+    console.log(`[Chat Bot] Server listening on http://localhost:${port}`);
     console.log(
-      `[FarmGrid AI] Provider: ${info.provider} | Chat: ${info.model} | STT: ${info.sttModel} | TTS: ${info.ttsModel}`
+      `[Chat Bot] Provider: ${info.provider} | Chat: ${info.model} | STT: ${info.sttModel} | TTS: ${info.ttsModel}`
     );
     if (!info.aiConfigured) {
       console.warn(
-        '[FarmGrid AI] GEMINI_API_KEY is not configured in backend/.env. Health endpoint is active; chat and voice fallback will return 503.'
+        '[Chat Bot] GEMINI_API_KEY is not configured in backend/.env. Health endpoint is active; chat and voice fallback will return 503.'
       );
     }
   });
 }
+
+export default app;
